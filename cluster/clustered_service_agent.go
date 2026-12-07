@@ -116,6 +116,8 @@ func NewClusteredServiceAgent(
 		marshaller: codecs.NewSbeGoMarshaller(),
 		options:    options,
 	}
+	serviceAdapter.fragmentHandler = serviceAdapter.onFragment
+	logAdapter.fragmentHandler = logAdapter.onFragment
 
 	counterFile, _, _ := counters.MapFile(aeronCtx.CncFileName())
 	countersReader := counters.NewReader(
