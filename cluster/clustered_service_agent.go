@@ -678,6 +678,9 @@ func (agent *ClusteredServiceAgent) offerToSession(
 	if agent.role != Leader {
 		return ClientSessionMockedOffer
 	}
+	if publication == nil {
+		return aeron.NotConnected // patch 6: no response publication
+	}
 
 	hdrBuf := agent.sessionMsgHdrBuffer
 	hdrBuf.PutInt64(SBEHeaderLength+8, clusterSessionId)
