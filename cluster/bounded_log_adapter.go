@@ -17,6 +17,7 @@ import (
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
+	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
@@ -33,6 +34,10 @@ type boundedLogAdapter struct {
 	image          aeron.Image
 	builder        *bytes.Buffer
 	maxLogPosition int64
+	// fragmentHandler is adapter.onFragment, created once in newClusteredServiceAgent. A method
+	// value passed to Image.BoundedPoll (an interface) escapes to the heap, so poll would allocate
+	// the closure on every call: millions per second in the idle service loop.
+	fragmentHandler term.FragmentHandler
 }
 
 func (adapter *boundedLogAdapter) isDone() bool {
@@ -42,7 +47,7 @@ func (adapter *boundedLogAdapter) isDone() bool {
 }
 
 func (adapter *boundedLogAdapter) poll(limitPos int64) int {
-	return adapter.image.BoundedPoll(adapter.onFragment, limitPos, adapter.options.LogFragmentLimit)
+	return adapter.image.BoundedPoll(adapter.fragmentHandler, limitPos, adapter.options.LogFragmentLimit)
 }
 
 func (adapter *boundedLogAdapter) onFragment(

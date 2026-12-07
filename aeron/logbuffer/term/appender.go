@@ -54,8 +54,15 @@ func (header *headerWriter) fill(defaultHdr *atomic.Buffer) {
 	header.streamID = defaultHdr.GetInt32(logbuffer.DataFrameHeader.StreamIDFieldOffset)
 }
 
+// write writes the frame header with a negative length: the frame is claimed but not yet published.
+// The driver's term unblocker reads it when a publication stalls past the timeout, and it must not
+// see bytes of the frame before -length, otherwise it would take them for the next frame and pad
+// over a claimed one. So, as in the Java HeaderWriter, this is a store followed by a StoreStore
+// barrier rather than a full barrier: atomic.StoreInt32 is XCHG on amd64 and stalls on the cache
+// miss for a fresh term line instead of letting it overlap with the copy. The frame is published by
+// the release store of the length in SetFrameLength.
 func (header *headerWriter) write(termBuffer *atomic.Buffer, offset, length, termID int32) {
-	termBuffer.PutInt32Ordered(offset, -length)
+	termBuffer.PutInt32StoreFence(offset, -length)
 
 	termBuffer.PutInt8(offset+logbuffer.DataFrameHeader.VersionFieldOffset, logbuffer.DataFrameHeader.CurrentVersion)
 	termBuffer.PutUInt8(offset+logbuffer.DataFrameHeader.FlagsFieldOffset, unfragmented)
@@ -71,7 +78,17 @@ type Appender struct {
 	termBuffer   *atomic.Buffer
 	tailCounter  flyweight.Int64Field
 	headerWriter headerWriter
+	// exclusive: a single thread writes to the publication (ExclusivePublication). The tail is
+	// advanced with a release store, not with an atomic add.
+	exclusive bool
 }
+
+// SetExclusive switches the appender to single-writer mode, like ExclusiveTermAppender in Java
+// Aeron: the tail is read with a plain load and written with a release store. On amd64 that is
+// MOV instead of LOCK XADD, a full barrier that waits for the store buffer (the previous frame)
+// to drain and takes the tail cache line from the driver conductor. Call it only for publications
+// that the driver granted as exclusive: other clients may write to a shared publication.
+func (appender *Appender) SetExclusive() { appender.exclusive = true }
 
 // MakeAppender is the factory function for term Appenders
 func MakeAppender(logBuffers *logbuffer.LogBuffers, partitionIndex int) *Appender {
@@ -97,6 +114,14 @@ func (appender *Appender) SetRawTail(v int64) {
 }
 
 func (appender *Appender) getAndAddRawTail(alignedLength int32) int64 {
+	if appender.exclusive {
+		// Only this thread writes the tail, so the load sees its own previous store. As in Java,
+		// the tail is advanced before the frame is written: the driver conductor derives the
+		// publication position from it.
+		rawTail := appender.tailCounter.Get()
+		appender.tailCounter.SetRelease(rawTail + int64(alignedLength))
+		return rawTail
+	}
 	return appender.tailCounter.GetAndAddInt64(int64(alignedLength))
 }
 

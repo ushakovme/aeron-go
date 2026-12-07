@@ -53,8 +53,26 @@ func newContainerClientSession(
 	agent *ClusteredServiceAgent,
 ) (*containerClientSession, error) {
 	pub, err := agent.aeronClient.AddPublication(responseChannel, responseStreamId)
+	return sessionWithPublication(id, responseStreamId, responseChannel, encodedPrincipal, agent, pub, err), nil
+}
+
+// sessionWithPublication makes a session with or without a response publication. A failure to
+// add the publication (the client address does not resolve: the client is gone) does not crash
+// the node, as in the Java service container: the session is opened without a publication and
+// offers to it return NotConnected. Before, the error ended in a panic in boundedLogAdapter, and a
+// log replay with such an event crashed every node at once (patch 6, PATCHES.md).
+func sessionWithPublication(
+	id int64,
+	responseStreamId int32,
+	responseChannel string,
+	encodedPrincipal []byte,
+	agent *ClusteredServiceAgent,
+	pub *aeron.Publication,
+	err error,
+) *containerClientSession {
 	if err != nil {
-		return nil, err
+		logger.Warningf("session %d: no response publication %s: %v", id, responseChannel, err)
+		pub = nil
 	}
 	return &containerClientSession{
 		id:               id,
@@ -63,7 +81,7 @@ func newContainerClientSession(
 		encodedPrincipal: encodedPrincipal,
 		agent:            agent,
 		response:         pub,
-	}, nil
+	}
 }
 
 func (s *containerClientSession) Id() int64 {

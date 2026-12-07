@@ -77,6 +77,12 @@ func (fld *Int64Field) Set(value int64) {
 	*(*int64)(fld.offset) = value
 }
 
+// SetRelease is a release store of the field (putLongOrdered in Agrona): no full barrier, unlike
+// an atomic store.
+func (fld *Int64Field) SetRelease(value int64) {
+	atomic.StoreInt64Release((*int64)(fld.offset), value)
+}
+
 func (fld *Int64Field) GetAndAddInt64(value int64) int64 {
 	n := syncatomic.AddInt64((*int64)(fld.offset), value)
 	return n - value

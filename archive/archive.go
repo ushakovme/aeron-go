@@ -613,6 +613,23 @@ func (archive *Archive) AddRecordedPublication(channel string, stream int32) (*a
 	if !publication.IsOriginal() {
 		return nil, fmt.Errorf("publication already added for channel=%s stream=%d", channel, stream)
 	}
+	return archive.startRecordingPublication(publication, stream)
+}
+
+// AddRecordedExclusivePublication adds an exclusive publication recorded by the Archive on its
+// session id, like addRecordedExclusivePublication in Java: a single thread writes to it and the
+// tail is advanced without an atomic add.
+func (archive *Archive) AddRecordedExclusivePublication(channel string, stream int32) (*aeron.Publication, error) {
+	publication, err := archive.AddExclusivePublication(channel, stream)
+	if err != nil {
+		return nil, err
+	}
+	return archive.startRecordingPublication(publication, stream)
+}
+
+// startRecordingPublication starts the Archive recording of the publication on the channel with
+// its session id.
+func (archive *Archive) startRecordingPublication(publication *aeron.Publication, stream int32) (*aeron.Publication, error) {
 
 	correlationID := nextCorrelationID()
 	logger.Debugf("AddRecordedPublication(), correlationID:%d", correlationID)
