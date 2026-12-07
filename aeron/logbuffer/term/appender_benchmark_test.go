@@ -4,26 +4,47 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
 	"github.com/lirm/aeron-go/aeron/util"
 )
 
-// Frame append cost with a concurrent consumer: the frame length written with full barriers
-// (atomic.StoreInt32, XCHG on amd64) for both the negative length in the header and the final
-// length, as before, versus the store-fence and release stores used now. The load mimics a service
-// that does some work, sends a ~100 byte reply (2 MB term), does more work and appends a ~250 byte
-// event (4 MB term). A consumer goroutine reads and cleans each publication like the driver does.
-// The append cost is the difference from workOnly.
+// Frame write comparison. Two independent changes against upstream aeron-go: the length write
+// (two atomic stores, XCHG on amd64; one atomic store at the end; a release store) and the payload
+// copy (the byte loop of the upstream util.Memcpy or memmove). patched is the current code.
+// The load is modelled on a cluster service handling a request: "processing", a reply to the
+// client (2 MB term, ~100 B), "processing" again, an event to the Archive (4 MB term, ~250 B).
+// Each publication is read and cleaned by a consumer on its own goroutine, like the driver. The
+// cost of the write is the difference from workOnly.
 //
 //	go test -run '^$' -bench AppendWithConsumer -count 8 ./aeron/logbuffer/term/
 
-// fullBarrierAppendUnfragmentedMessage2 is AppendUnfragmentedMessage2 with both frame length stores
-// done by PutInt32Ordered (atomic.StoreInt32).
-func fullBarrierAppendUnfragmentedMessage2(appender *Appender,
+// upstreamMemcpy is util.Memcpy of upstream aeron-go: one eighth of the length is copied by words,
+// the rest byte by byte.
+func upstreamMemcpy(dest uintptr, src uintptr, length int32) {
+	var i int32
+	i8 := length >> 3
+	for ; i < i8; i += 8 {
+		*(*uint64)(unsafe.Pointer(dest + uintptr(i))) = *(*uint64)(unsafe.Pointer(src + uintptr(i)))
+	}
+	i4 := (length - i) >> 2
+	for ; i < i4; i += 4 {
+		*(*uint32)(unsafe.Pointer(dest + uintptr(i))) = *(*uint32)(unsafe.Pointer(src + uintptr(i)))
+	}
+	for ; i < length; i++ {
+		*(*int8)(unsafe.Pointer(dest + uintptr(i))) = *(*int8)(unsafe.Pointer(src + uintptr(i)))
+	}
+}
+
+// referenceAppendUnfragmentedMessage2 is AppendUnfragmentedMessage2 with a choice of length writes
+// (firstOrdered: -length in the header; lastOrdered: the final length atomically, otherwise a
+// release store) and of the copy (upstreamCopy: the byte loop of the upstream util.Memcpy).
+func referenceAppendUnfragmentedMessage2(appender *Appender,
 	srcBufferOne *atomic.Buffer, srcOffsetOne int32, lengthOne int32,
 	srcBufferTwo *atomic.Buffer, srcOffsetTwo int32, lengthTwo int32,
+	firstOrdered bool, lastOrdered bool, upstreamCopy bool,
 ) (resultingOffset int64, termID int32) {
 	frameLength := lengthOne + lengthTwo + logbuffer.DataFrameHeader.Length
 	alignedLength := util.AlignInt32(frameLength, logbuffer.FrameAlignment)
@@ -40,28 +61,52 @@ func fullBarrierAppendUnfragmentedMessage2(appender *Appender,
 	offset := int32(termOffset)
 	dataOffset := offset + logbuffer.DataFrameHeader.Length
 	appender.headerWriter.write(appender.termBuffer, offset, frameLength, termID)
-	appender.termBuffer.PutInt32Ordered(offset, -frameLength)
-	appender.termBuffer.PutBytes(dataOffset, srcBufferOne, srcOffsetOne, lengthOne)
-	appender.termBuffer.PutBytes(dataOffset+lengthOne, srcBufferTwo, srcOffsetTwo, lengthTwo)
+	if firstOrdered {
+		appender.termBuffer.PutInt32Ordered(offset, -frameLength)
+	}
+	if upstreamCopy {
+		termPointer := uintptr(appender.termBuffer.Ptr())
+		upstreamMemcpy(termPointer+uintptr(dataOffset), uintptr(srcBufferOne.Ptr())+uintptr(srcOffsetOne), lengthOne)
+		upstreamMemcpy(termPointer+uintptr(dataOffset+lengthOne), uintptr(srcBufferTwo.Ptr())+uintptr(srcOffsetTwo), lengthTwo)
+	} else {
+		appender.termBuffer.PutBytes(dataOffset, srcBufferOne, srcOffsetOne, lengthOne)
+		appender.termBuffer.PutBytes(dataOffset+lengthOne, srcBufferTwo, srcOffsetTwo, lengthTwo)
+	}
 	reservedValue := DefaultReservedValueSupplier(appender.termBuffer, offset, frameLength)
 	appender.termBuffer.PutInt64(offset+logbuffer.DataFrameHeader.ReservedValueFieldOffset, reservedValue)
-	appender.termBuffer.PutInt32Ordered(offset, frameLength)
+	if lastOrdered {
+		appender.termBuffer.PutInt32Ordered(offset, frameLength)
+	} else {
+		logbuffer.SetFrameLength(appender.termBuffer, offset, frameLength)
+	}
 	return resultingOffset, termID
 }
 
 type benchmarkAppend func(appender *Appender, one *atomic.Buffer, lengthOne int32,
 	two *atomic.Buffer, lengthTwo int32) (int64, int32)
 
+func referenceVariant(firstOrdered, lastOrdered, upstreamCopy bool) benchmarkAppend {
+	return func(appender *Appender, one *atomic.Buffer, lengthOne int32, two *atomic.Buffer, lengthTwo int32) (int64, int32) {
+		return referenceAppendUnfragmentedMessage2(appender, one, 0, lengthOne, two, 0, lengthTwo,
+			firstOrdered, lastOrdered, upstreamCopy)
+	}
+}
+
 var benchmarkVariants = []struct {
-	name   string
-	append benchmarkAppend
+	name      string
+	append    benchmarkAppend
+	exclusive bool // appenders in single-writer mode (exclusive publication)
 }{
-	{"fullBarrier", func(appender *Appender, one *atomic.Buffer, lengthOne int32, two *atomic.Buffer, lengthTwo int32) (int64, int32) {
-		return fullBarrierAppendUnfragmentedMessage2(appender, one, 0, lengthOne, two, 0, lengthTwo)
-	}},
-	{"release", func(appender *Appender, one *atomic.Buffer, lengthOne int32, two *atomic.Buffer, lengthTwo int32) (int64, int32) {
-		return appender.AppendUnfragmentedMessage2(one, 0, lengthOne, two, 0, lengthTwo, DefaultReservedValueSupplier)
-	}},
+	{"upstream", referenceVariant(true, true, true), false},
+	{"upstreamCopy/release", referenceVariant(false, false, true), false},
+	{"memmove/twoOrdered", referenceVariant(true, true, false), false},
+	{"memmove/oneOrdered", referenceVariant(false, true, false), false},
+	{"patched", patchedAppend, false},
+	{"patched/exclusive", patchedAppend, true},
+}
+
+func patchedAppend(appender *Appender, one *atomic.Buffer, lengthOne int32, two *atomic.Buffer, lengthTwo int32) (int64, int32) {
+	return appender.AppendUnfragmentedMessage2(one, 0, lengthOne, two, 0, lengthTwo, DefaultReservedValueSupplier)
 }
 
 var benchmarkWorkState [16 << 10]uint64
@@ -92,6 +137,10 @@ func BenchmarkAppendWithConsumer(b *testing.B) {
 			b.Run(fmt.Sprintf("work=%d/%s", iterations, variant.name), func(b *testing.B) {
 				reply := newTestPublication(b, 2<<20)
 				event := newTestPublication(b, 4<<20)
+				if variant.exclusive {
+					reply.setExclusive()
+					event.setExclusive()
+				}
 				// The consumer touches every cache line of a frame, like a sender or a recorder.
 				var sums [2]int64
 				var consumers sync.WaitGroup

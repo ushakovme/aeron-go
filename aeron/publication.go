@@ -85,6 +85,15 @@ func NewPublication(logBuffers *logbuffer.LogBuffers) *Publication {
 	return pub
 }
 
+// setExclusive switches the appenders to single-writer mode (term.Appender.SetExclusive). Only
+// for publications that the driver granted as exclusive: Offer, Offer2 and TryClaim of such a
+// publication are called from one thread.
+func (pub *Publication) setExclusive() {
+	for _, appender := range pub.appenders {
+		appender.SetExclusive()
+	}
+}
+
 // ChannelStatusID returns the counter used to represent the channel status
 // for this publication.
 func (pub *Publication) ChannelStatusID() int32 {

@@ -64,7 +64,18 @@ func requiredFragmentedLength(length int32) int32 {
 
 // TestAppenderConcurrentReader runs a writer and a term.Read reader on different goroutines. Once the
 // reader sees a positive frame length it must see the whole frame: the header and every message byte.
+// It runs in both appender modes: shared tail (LOCK XADD) and exclusive (release store).
 func TestAppenderConcurrentReader(t *testing.T) {
+	for _, exclusive := range []bool{false, true} {
+		name := "concurrent"
+		if exclusive {
+			name = "exclusive"
+		}
+		t.Run(name, func(t *testing.T) { appenderConcurrentReader(t, exclusive) })
+	}
+}
+
+func appenderConcurrentReader(t *testing.T, exclusive bool) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("needs two threads: a writer and a reader")
 	}
@@ -74,6 +85,9 @@ func TestAppenderConcurrentReader(t *testing.T) {
 	}
 	// Minimum term length: the log rotates thousands of times per run, with padding in every term.
 	publication := newTestPublication(t, logbuffer.TermMinLength)
+	if exclusive {
+		publication.setExclusive()
+	}
 
 	var lastSeq goatomic.Int64
 	var failure goatomic.Pointer[error]

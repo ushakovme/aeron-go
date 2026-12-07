@@ -14,3 +14,10 @@ TEXT ·storeInt32StoreFence(SB), NOSPLIT, $0-12
 	MOVL value+8(FP), BX
 	MOVL BX, 0(AX)
 	RET
+
+// func storeInt64Release(addr *int64, value int64)
+TEXT ·storeInt64Release(SB), NOSPLIT, $0-16
+	MOVQ addr+0(FP), AX
+	MOVQ value+8(FP), BX
+	MOVQ BX, 0(AX)
+	RET

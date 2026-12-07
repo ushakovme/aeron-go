@@ -70,6 +70,9 @@ type publicationStateDefn struct {
 	errorMessage             string
 	buffers                  *logbuffer.LogBuffers
 	publication              *Publication
+	// exclusive: the publication was added as exclusive (AddExclusivePublication). Only this
+	// client writes to it, and its appenders work in single-writer mode.
+	exclusive bool
 }
 
 func (pub *publicationStateDefn) Init(channel string, regID int64, streamID int32, now int64) *publicationStateDefn {
@@ -406,6 +409,7 @@ func (cc *ClientConductor) AddExclusivePublication(channel string, streamID int3
 
 	pubState := new(publicationStateDefn)
 	pubState.Init(channel, regID, streamID, now)
+	pubState.exclusive = true
 
 	cc.pubs = append(cc.pubs, pubState)
 
@@ -438,6 +442,9 @@ func (cc *ClientConductor) FindPublication(registrationID int64) (*Publication, 
 			publication.sessionID = pub.sessionID
 			publication.pubLimit = NewPosition(cc.counterValuesBuffer, pub.posLimitCounterID)
 			publication.channelStatusIndicatorID = pub.channelStatusIndicatorID
+			if pub.exclusive {
+				publication.setExclusive()
+			}
 			pub.publication = publication
 			return publication, nil
 		case RegistrationStatus.ErroredMediaDriver:

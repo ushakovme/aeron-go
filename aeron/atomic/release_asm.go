@@ -16,3 +16,8 @@ func storeInt32Release(addr *int32, value int32)
 //
 //go:noescape
 func storeInt32StoreFence(addr *int32, value int32)
+
+// storeInt64Release is a release store of a 64-bit value: MOV on amd64, STLR on arm64.
+//
+//go:noescape
+func storeInt64Release(addr *int64, value int64)

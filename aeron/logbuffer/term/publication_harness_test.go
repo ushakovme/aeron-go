@@ -71,6 +71,13 @@ func newTestPublication(tb testing.TB, termLength int32) *testPublication {
 	return publication
 }
 
+// setExclusive switches the appenders to single-writer mode, as for an exclusive publication.
+func (publication *testPublication) setExclusive() {
+	for _, appender := range publication.appenders {
+		appender.SetExclusive()
+	}
+}
+
 // offer appends a frame to the active term with write; when the term trips it rotates the log and
 // retries, like Publication.Offer after AdminAction. The writer stays at most one term ahead of the
 // consumer, which is the publication limit. It returns false if the consumer stopped and the frame
