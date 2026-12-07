@@ -34,6 +34,13 @@ const NullValue = -1
 const NullPosition = -1
 const markFileUpdateIntervalMs = 1000
 
+// clockCheckInterval is how many DoWork iterations pass between clock checks. The clock is only
+// needed to poll the service adapter once per millisecond and to update the mark file once per
+// second, while time.Now on every iteration takes 4-6% of the service thread under load: millions
+// of iterations per second, 30-50 ns per call in a VM. 64 iterations are microseconds against a
+// millisecond clock step. Must be a power of two.
+const clockCheckInterval = 64
+
 const (
 	recordingPosCounterTypeId  = 100
 	commitPosCounterTypeId     = 203
@@ -54,6 +61,7 @@ type ClusteredServiceAgent struct {
 	activeLogEvent           *activeLogEvent
 	cachedTimeMs             int64
 	markFileUpdateDeadlineMs int64
+	dutyCycles               uint64 // DoWork iterations, for clockCheckInterval
 	logPosition              int64
 	clusterTime              int64
 	timeUnit                 codecs.ClusterTimeUnitEnum
@@ -286,6 +294,14 @@ func (agent *ClusteredServiceAgent) addSessionFromSnapshot(session *containerCli
 	agent.sessions[session.id] = session
 }
 
+// clockCheckDue reports whether it is time to check the clock: on the first iteration and then
+// once per clockCheckInterval.
+func (agent *ClusteredServiceAgent) clockCheckDue() bool {
+	due := agent.dutyCycles&(clockCheckInterval-1) == 0
+	agent.dutyCycles++
+	return due
+}
+
 func (agent *ClusteredServiceAgent) checkForClockTick() bool {
 	nowMs := time.Now().UnixMilli()
 	if agent.cachedTimeMs != nowMs {
@@ -332,7 +348,7 @@ func (agent *ClusteredServiceAgent) terminate() {
 func (agent *ClusteredServiceAgent) DoWork() int {
 	work := 0
 
-	if agent.checkForClockTick() {
+	if agent.clockCheckDue() && agent.checkForClockTick() {
 		agent.pollServiceAdapter()
 	}
 
