@@ -74,6 +74,7 @@ type ClusteredServiceAgent struct {
 	sessions                 map[int64]ClientSession
 	commitPosition           *counters.ReadableCounter
 	sessionMsgHdrBuffer      *atomic.Buffer
+	snapshotArchive          archiveSession // one archive session for every snapshot, see takeSnapshot
 }
 
 func NewClusteredServiceAgent(
@@ -145,6 +146,13 @@ func NewClusteredServiceAgent(
 		terminationPosition: NullPosition,
 		sessions:            map[int64]ClientSession{},
 		sessionMsgHdrBuffer: codecs.MakeClusterMessageBuffer(SessionMessageHeaderTemplateId, SessionMessageHdrBlockLength),
+	}
+	agent.snapshotArchive.connect = func() (snapshotArchive, error) {
+		arch, err := archive.NewArchiveWithAeron(agent.opts.ArchiveOptions, agent.aeronCtx, agent.aeronClient)
+		if err != nil {
+			return nil, err
+		}
+		return arch, nil
 	}
 	serviceAdapter.agent = agent
 	logAdapter.agent = agent
@@ -601,44 +609,62 @@ func (agent *ClusteredServiceAgent) onMembershipChange(
 	}
 }
 
+// takeSnapshot records the snapshot on a new recorded publication of the archive session the
+// agent keeps for all its snapshots (on its own aeron client), and waits until the archive has
+// recorded all of it before the ack, like ClusteredServiceAgent.onTakeSnapshot in Java. Upstream
+// connected a new aeron client and a new archive session for every snapshot and closed both after
+// it: the connect, the archive handshake and the close of the client (its conductor is polled with
+// 10 ms sleeps) stood the log still for about 90 ms on every member.
 func (agent *ClusteredServiceAgent) takeSnapshot(logPos int64, leadershipTermId int64) (int64, error) {
-	arch, err := archive.NewArchive(agent.opts.ArchiveOptions, agent.aeronCtx)
+	arch, err := agent.snapshotArchive.get()
 	if err != nil {
 		return NullValue, err
 	}
-	defer closeArchive(arch)
+	recordingId, err := agent.recordSnapshot(arch, logPos, leadershipTermId)
+	if err != nil {
+		// The session may be what failed: the next snapshot opens a new one.
+		agent.snapshotArchive.drop()
+	}
+	return recordingId, err
+}
 
+func (agent *ClusteredServiceAgent) recordSnapshot(arch snapshotArchive, logPos int64, leadershipTermId int64) (int64, error) {
 	pub, err := arch.AddRecordedPublication(agent.opts.SnapshotChannel, agent.opts.SnapshotStreamId)
 	if err != nil {
 		return NullValue, err
 	}
 	defer closePublication(pub)
 
-	recordingId, err := agent.awaitRecordingId(pub.SessionID())
+	recordingId, counterId, err := agent.awaitRecordingId(pub.SessionID())
 	if err != nil {
-		return 0, err
+		return NullValue, err
 	}
 
 	logger.Debugf("takeSnapshot - got recordingId: %d", recordingId)
 	snapshotTaker := newSnapshotTaker(agent.opts, pub)
 	if err := snapshotTaker.markBegin(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
-		return 0, err
+		return NullValue, err
 	}
 	for _, session := range agent.sessions {
 		if err := snapshotTaker.snapshotSession(session); err != nil {
-			return 0, err
+			return NullValue, err
 		}
 	}
 	if err := snapshotTaker.markEnd(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
-		return 0, err
+		return NullValue, err
 	}
 	agent.checkForClockTick()
 	agent.service.OnTakeSnapshot(pub)
 
+	if err := agent.awaitRecordingComplete(recordingId, counterId, pub.Position()); err != nil {
+		return NullValue, err
+	}
 	return recordingId, nil
 }
 
-func (agent *ClusteredServiceAgent) awaitRecordingId(sessionId int32) (int64, error) {
+// awaitRecordingId returns the recording of the publication with sessionId and the id of its
+// recording position counter.
+func (agent *ClusteredServiceAgent) awaitRecordingId(sessionId int32) (int64, int32, error) {
 	start := time.Now()
 	for time.Since(start) < agent.opts.Timeout {
 		recId := int64(NullValue)
@@ -650,11 +676,47 @@ func (agent *ClusteredServiceAgent) awaitRecordingId(sessionId int32) (int64, er
 			return false
 		})
 		if counterId != NullValue {
-			return recId, nil
+			return recId, counterId, nil
 		}
 		agent.Idle(0)
 	}
-	return NullValue, fmt.Errorf("timed out waiting for recordingId for sessionId=%d", sessionId)
+	return NullValue, NullValue, fmt.Errorf("timed out waiting for recordingId for sessionId=%d", sessionId)
+}
+
+// awaitRecordingComplete waits until the archive has recorded the snapshot up to position, like
+// awaitRecordingComplete in Java: the ack must not name a recording that is not complete yet.
+func (agent *ClusteredServiceAgent) awaitRecordingComplete(recordingId int64, counterId int32, position int64) error {
+	start := time.Now()
+	for agent.counters.GetCounterValue(counterId) < position {
+		if !agent.isRecordingCounter(counterId, recordingId) {
+			return fmt.Errorf("recording stopped before it was complete: recordingId=%d position=%d", recordingId, position)
+		}
+		if time.Since(start) >= agent.opts.Timeout {
+			return fmt.Errorf("timed out waiting for recording to complete: recordingId=%d position=%d recorded=%d",
+				recordingId, position, agent.counters.GetCounterValue(counterId))
+		}
+		agent.Idle(0)
+	}
+	return nil
+}
+
+// isRecordingCounter reports whether counterId is still the recording position of recordingId
+// (RecordingPos.isActive in Java).
+func (agent *ClusteredServiceAgent) isRecordingCounter(counterId int32, recordingId int64) bool {
+	if !agent.counters.IsCounterAllocated(counterId) || agent.counters.GetCounterTypeId(counterId) != recordingPosCounterTypeId {
+		return false
+	}
+	id, err := agent.counters.GetKeyPartInt64(counterId, 0)
+	return err == nil && id == recordingId
+}
+
+// Close closes the archive session of the snapshots and the aeron client of the agent.
+func (agent *ClusteredServiceAgent) Close() error {
+	agent.snapshotArchive.drop()
+	if agent.aeronClient != nil {
+		return agent.aeronClient.Close()
+	}
+	return nil
 }
 
 func (agent *ClusteredServiceAgent) onServiceTerminationPosition(position int64) {

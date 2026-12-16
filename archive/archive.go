@@ -41,6 +41,7 @@ type Archive struct {
 	Events       *RecordingEventsAdapter // For async recording events (must be enabled)
 	Listeners    *ArchiveListeners       // Per client event listeners for async callbacks
 	mtx          sync.Mutex              // To ensure no overlapped I/O on archive RPC calls
+	ownsAeron    bool                    // aeron was connected by NewArchive and is closed by Close
 }
 
 // Constant values used to control behaviour of StartReplay
@@ -188,10 +189,24 @@ func AddSessionIdToChannel(channel string, sessionID int32) (string, error) {
 // You may provide your own archive Options or otherwise one will be created from defaults
 // You may provide your own aeron Context or otherwise one will be created from defaults
 func NewArchive(options *Options, context *aeron.Context) (*Archive, error) {
+	return newArchive(options, context, nil)
+}
+
+// NewArchiveWithAeron opens an archive session on an aeron client the caller already has, like
+// AeronArchive.connect with a context that does not own its client in Java: no new client (and no
+// conductor goroutine, no driver handshake) per session. Close ends the session but leaves the
+// client open. context is the one the client was connected with.
+func NewArchiveWithAeron(options *Options, context *aeron.Context, client *aeron.Aeron) (*Archive, error) {
+	if client == nil {
+		return nil, fmt.Errorf("NewArchiveWithAeron: nil aeron client")
+	}
+	return newArchive(options, context, client)
+}
+
+func newArchive(options *Options, context *aeron.Context, client *aeron.Aeron) (*Archive, error) {
 	var err error
 
 	archive := new(Archive)
-	archive.aeron = new(aeron.Aeron)
 	archive.aeronContext = context
 
 	defer func() {
@@ -261,10 +276,15 @@ func NewArchive(options *Options, context *aeron.Context) (*Archive, error) {
 		archive.aeronContext.NewPublicationHandler(archive.Listeners.NewPublicationListener)
 	}
 
-	// Connect the underlying aeron
-	archive.aeron, err = aeron.Connect(archive.aeronContext)
-	if err != nil {
-		return nil, err
+	// Connect the underlying aeron, unless the caller gave its own
+	if client != nil {
+		archive.aeron = client
+	} else {
+		archive.aeron, err = aeron.Connect(archive.aeronContext)
+		if err != nil {
+			return nil, err
+		}
+		archive.ownsAeron = true
 	}
 
 	// and then the subscription, it's poller and initiate a connection
@@ -364,11 +384,20 @@ func (archive *Archive) Close() error {
 		archive.Control.Subscription.Close()
 	}
 
-	if archive.aeron != nil {
+	if archive.aeron != nil && archive.ownsAeron {
 		return archive.aeron.Close()
 	}
 
 	return nil
+}
+
+// IsConnected reports whether the control session can still be used: the request publication to
+// the archive and the response subscription from it are both connected. The archive closes the
+// response publication of a session it has dropped, so a dropped session reads false here instead
+// of timing out on the next request.
+func (archive *Archive) IsConnected() bool {
+	return archive.Proxy != nil && archive.Proxy.Publication != nil && archive.Proxy.Publication.IsConnected() &&
+		archive.Control != nil && archive.Control.Subscription != nil && archive.Control.Subscription.IsConnected()
 }
 
 // Aeron returns the archive's aeron client.
