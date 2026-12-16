@@ -219,9 +219,12 @@ Not fixed: after a connect response timeout the client still waits 30 s before t
 `archive/archive.go`, `cluster/clustered_service_agent.go`, `cluster/archive_session.go`.
 
 `takeSnapshot` connected a new aeron client and a new archive session (`archive.NewArchive`) for
-every snapshot and closed both after it. The service thread does that while the log stands still,
-and the close of the client alone polls its conductor with 10 ms sleeps: on a three-node cluster
-about 90 ms of every snapshot cycle was this opening and closing, with 6 ms of writing.
+every snapshot and closed both after it. The service thread does that while the log stands still:
+on a three-node cluster the connect took 15-22 ms and the close of the client polls its conductor
+with 10 ms sleeps. (The larger part of the pause there was elsewhere: the recorded publication of
+the default snapshot channel, `aeron:ipc?alias=snapshot`, has the IPC term length of 64 MiB, and
+the driver creates a 192 MiB log buffer for every snapshot. That is the user's channel to set,
+e.g. `|term-length=4m`; this patch does not change the default.)
 
 - `archive.NewArchiveWithAeron` opens an archive session on an aeron client the caller already has
   (like `AeronArchive.connect` with a context that does not own its client in Java); `Close` of
