@@ -101,7 +101,12 @@ func TestMain(m *testing.M) {
 	archive, err = NewArchive(options, context)
 	if err != nil || archive == nil {
 		log.Printf("archive-media-driver connection failed, skipping all archive_tests:%s", err.Error())
-		return
+		// Run the tests that need no driver (patch 8). Not the whole package: some of the
+		// others fail without a driver, as on the base commit.
+		if flag.Lookup("test.run").Value.String() == "" {
+			_ = flag.Set("test.run", noDriverTests)
+		}
+		os.Exit(m.Run())
 	}
 	haveArchive = true
 

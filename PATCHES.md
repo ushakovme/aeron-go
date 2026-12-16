@@ -2,7 +2,7 @@
 
 This fork is `github.com/lirm/aeron-go` at commit
 [`8b05ad14e456`](https://github.com/lirm/aeron-go/commit/8b05ad14e456006a34f1b434719775a4d96d3fbc)
-(pseudo-version `v0.0.0-20240606170339-8b05ad14e456`) plus the seven patches listed below, one
+(pseudo-version `v0.0.0-20240606170339-8b05ad14e456`) plus the eight patches listed below, one
 commit per patch. This file is the source of truth for what the fork changes and why.
 
 The module path in `go.mod` is still `github.com/lirm/aeron-go`, so the fork is used through a
@@ -45,6 +45,10 @@ aeron/publication.go
 aeron/util/bits.go
 aeron/util/util_test.go
 archive/archive.go
+archive/archive_aeron_test.go
+archive/archive_test.go
+cluster/archive_session.go
+cluster/archive_session_test.go
 cluster/bounded_log_adapter.go
 cluster/client/aeron_cluster.go
 cluster/client/aeron_cluster_test.go
@@ -59,7 +63,7 @@ cluster/service_adapter.go
 `git log --oneline --no-merges 8b05ad14e456..HEAD` shows the patch commits themselves.
 
 To move to a newer upstream commit: merge it, or rebase the patch commits onto it, update the
-base commit above, and run the tests of `aeron/util`, `aeron/logbuffer/term`, `cluster` and
+base commit above, and run the tests of `aeron/util`, `aeron/logbuffer/term`, `archive`, `cluster` and
 `cluster/client`.
 
 Patches 1, 2 and 7 are also proposed upstream
@@ -73,7 +77,8 @@ in these patches. The section of a patch can be removed once upstream has it.
 ## Patches
 
 Patches 1-5 are about the cost of the publication and service hot paths; patches 6 and 7 fix
-failures found with a leader-kill series on a three-node cluster.
+failures found with a leader-kill series on a three-node cluster; patch 8 is about the pause of
+the log on a snapshot.
 
 ### 1. Frame length is written without a full barrier
 
@@ -209,12 +214,42 @@ kill.
 
 Not fixed: after a connect response timeout the client still waits 30 s before the next attempt.
 
+### 8. One archive session for all snapshots of the service
+
+`archive/archive.go`, `cluster/clustered_service_agent.go`, `cluster/archive_session.go`.
+
+`takeSnapshot` connected a new aeron client and a new archive session (`archive.NewArchive`) for
+every snapshot and closed both after it. The service thread does that while the log stands still:
+on a three-node cluster the connect took 15-22 ms and the close of the client polls its conductor
+with 10 ms sleeps. (The larger part of the pause there was elsewhere: the recorded publication of
+the default snapshot channel, `aeron:ipc?alias=snapshot`, has the IPC term length of 64 MiB, and
+the driver creates a 192 MiB log buffer for every snapshot. That is the user's channel to set,
+e.g. `|term-length=4m`; this patch does not change the default.)
+
+- `archive.NewArchiveWithAeron` opens an archive session on an aeron client the caller already has
+  (like `AeronArchive.connect` with a context that does not own its client in Java); `Close` of
+  such a session leaves the client open. `Archive.IsConnected` tells whether the request
+  publication and the response subscription of the session are still connected.
+- The agent opens the session on its own aeron client on the first snapshot and keeps it. Before a
+  snapshot it checks `IsConnected` and opens a new session if the archive has dropped the old one;
+  a snapshot that failed closes the session, so the next one starts on a new session.
+  `ClusteredServiceAgent.Close` (new) closes the session and the agent's aeron client.
+- A new recorded publication per snapshot stays, as in Java (each snapshot is its own recording).
+- Before the ack the agent waits until the archive has recorded the snapshot up to the position of
+  the publication (`awaitRecordingComplete`, as in Java): before, the publication was closed and
+  the snapshot acked without that wait.
+
+Tests: `TestArchiveSessionReused` (`cluster/archive_session_test.go`),
+`TestCloseLeavesBorrowedAeronOpen` (`archive/archive_aeron_test.go`). Without a media driver
+`TestMain` of `archive` used to skip the whole package; it now runs the tests that need no driver
+(`noDriverTests`).
+
 ## Tests
 
 None of the tests added by the patches needs a media driver:
 
 ```
-go test ./aeron/util/ ./aeron/logbuffer/term/ ./cluster/ ./cluster/client/
+go test ./aeron/util/ ./aeron/logbuffer/term/ ./archive/ ./cluster/ ./cluster/client/
 ```
 
 `go test ./...` also runs `systests`, which needs a running Aeron media driver and fails without
